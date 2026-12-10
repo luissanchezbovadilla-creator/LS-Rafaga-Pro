@@ -35,9 +35,9 @@ local powerManager = context.getSystemService(Context.POWER_SERVICE)
 -- 1B. VERSION Y ACTUALIZACIONES AUTOMATICAS (GitHub)
 -- ==========================================================
 -- Marca interna que identifica este plugin (no borrar): LS_RAFAGA_PLUGIN
-local VERSION_LOCAL = 20
-local URL_VERSION = "https://raw.githubusercontent.com/luissanchezbovadilla-creador/LS-Rafaga-Pro/main/version.txt"
-local URL_PLUGIN = "https://raw.githubusercontent.com/luissanchezbovadilla-creador/LS-Rafaga-Pro/main/LS_Rafaga.lua"
+local VERSION_LOCAL = 22
+local URL_VERSION = "https://raw.githubusercontent.com/luissanchezbovadilla-creator/LS-Rafaga-Pro/refs/heads/main/version.txt"
+local URL_PLUGIN = "https://raw.githubusercontent.com/luissanchezbovadilla-creator/LS-Rafaga-Pro/refs/heads/main/main.lua"
 -- Cada cuantos segundos se busca una actualizacion sola (6 horas)
 local INTERVALO_REVISION = 6 * 3600
 
@@ -72,60 +72,102 @@ local function fechaATiempo(texto)
   return os.time({year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 0, min = 0, sec = 0})
 end
 
-local function abrirConexion(url)
+local function resumirError(e)
+  local t = tostring(e or "sin detalle")
+  t = t:gsub("[\r\n]+", " ")
+  if #t > 180 then t = t:sub(1, 180) end
+  return t
+end
+
+-- Lee todo el contenido de un flujo de entrada (devuelve un ByteArrayOutputStream)
+local function leerFlujo(entrada)
+  local ClaseBytes = luajava.bindClass("java.io.ByteArrayOutputStream")
+  local ClaseArreglo = luajava.bindClass("java.lang.reflect.Array")
+  local tipoByte = luajava.bindClass("java.lang.Byte").TYPE
+  local buffer = ClaseArreglo.newInstance(tipoByte, 8192)
+  local bos = ClaseBytes()
+  while true do
+    local n = entrada.read(buffer)
+    if n < 0 then break end
+    bos.write(buffer, 0, n)
+  end
+  entrada.close()
+  return bos
+end
+
+-- Metodo A: conexion HTTP con tiempos de espera
+local function descargarMetodoA(url)
   local URL = luajava.bindClass("java.net.URL")
   local conexion = URL(url .. "?t=" .. tostring(os.time())).openConnection()
   conexion.setConnectTimeout(6000)
   conexion.setReadTimeout(10000)
   conexion.setUseCaches(false)
-  conexion.setRequestProperty("Cache-Control", "no-cache")
-  return conexion
+  local codigo = conexion.getResponseCode()
+  if codigo ~= 200 then error("HTTP " .. tostring(codigo), 0) end
+  return leerFlujo(conexion.getInputStream())
 end
 
--- Descarga una direccion y devuelve los bytes (ByteArrayOutputStream) o nil
+-- Metodo B: lectura directa de la direccion
+local function descargarMetodoB(url)
+  local URL = luajava.bindClass("java.net.URL")
+  return leerFlujo(URL(url .. "?t=" .. tostring(os.time())).openStream())
+end
+
+-- Descarga una direccion. Devuelve los bytes, o nil y el motivo del fallo
 local function descargarBytes(url)
-  local salida = nil
-  local ok = pcall(function()
-    local conexion = abrirConexion(url)
-    local codigo = conexion.getResponseCode()
-    if codigo ~= 200 then error("HTTP " .. tostring(codigo)) end
-    local entrada = conexion.getInputStream()
-    local ClaseBytes = luajava.bindClass("java.io.ByteArrayOutputStream")
-    local ClaseArreglo = luajava.bindClass("java.lang.reflect.Array")
-    local tipoByte = luajava.bindClass("java.lang.Byte").TYPE
-    local buffer = ClaseArreglo.newInstance(tipoByte, 8192)
-    local bos = ClaseBytes()
-    while true do
-      local n = entrada.read(buffer)
-      if n < 0 then break end
-      bos.write(buffer, 0, n)
-    end
-    entrada.close()
-    salida = bos
-  end)
-  if ok then return salida end
-  return nil
+  local okA, resA = pcall(descargarMetodoA, url)
+  if okA and resA then return resA end
+  local errA = tostring(resA)
+  -- Si el servidor respondio con un error, no tiene caso reintentar
+  if errA:find("HTTP", 1, true) then return nil, errA end
+  local okB, resB = pcall(descargarMetodoB, url)
+  if okB and resB then return resB end
+  return nil, errA .. " / " .. tostring(resB)
 end
 
--- Lee version.txt: devuelve numero de version y fecha de vencimiento
+-- Lee version.txt: devuelve numero de version y fecha de vencimiento.
+-- Acepta mayusculas, "version: 21", "version=2.1" y archivos con codificacion rara.
+-- Si falla, devuelve nil y el motivo.
 local function leerVersionRemota()
-  local bos = descargarBytes(URL_VERSION)
-  if not bos then return nil end
+  local bos, err = descargarBytes(URL_VERSION)
+  if not bos then return nil, err end
   local texto = ""
   pcall(function() texto = tostring(bos.toString("UTF-8")) end)
-  local v = tonumber(texto:match("version%s*=%s*(%d+)"))
-  local vence = texto:match("vence%s*=%s*(%d+%-%d+%-%d+)")
-  if not v then return nil end
+  -- Limpieza: quitar caracteres nulos (archivos UTF-16) y pasar a minusculas
+  pcall(function() texto = texto:gsub("\0", "") end)
+  texto = texto:lower()
+
+  local entero, decimal = texto:match("version[%s=:]*(%d+)[%.,]?(%d*)")
+  local v = nil
+  if entero then
+    v = tonumber(entero)
+    if decimal and decimal ~= "" then
+      v = v * 10 + tonumber(decimal:sub(1, 1))
+    end
+  end
+  local vence = texto:match("vence[%s=:]*(%d+%-%d+%-%d+)")
+
+  if not v then
+    local muestra = texto:gsub("[^%w%p ]", " "):sub(1, 40)
+    return nil, "version.txt sin formato valido. Empieza con: " .. muestra
+  end
   return v, vence
 end
 
 -- Descarga el plugin nuevo, lo valida y lo deja listo para la proxima vez
 local function instalarActualizacion(versionRemota)
   local instalada = false
-  pcall(function()
-    local bos = descargarBytes(URL_PLUGIN)
-    if not bos then return end
-    if bos.size() < 5000 then return end
+  local detalle = ""
+  local ok, errPcall = pcall(function()
+    local bos, errD = descargarBytes(URL_PLUGIN)
+    if not bos then
+      detalle = "no se pudo descargar el plugin: " .. tostring(errD)
+      return
+    end
+    if bos.size() < 5000 then
+      detalle = "el archivo del plugin descargado es demasiado pequeno"
+      return
+    end
 
     local rutaTemp = rutaActualizacion .. ".tmp"
     local ClaseSalida = luajava.bindClass("java.io.FileOutputStream")
@@ -135,16 +177,28 @@ local function instalarActualizacion(versionRemota)
 
     -- Validacion 1: que sea codigo Lua correcto
     local fn = loadfile(rutaTemp)
-    if not fn then return end
+    if not fn then
+      detalle = "el plugin descargado tiene errores de codigo"
+      return
+    end
 
     -- Validacion 2: que sea este plugin y que su version coincida
     local f = io.open(rutaTemp, "rb")
-    if not f then return end
+    if not f then
+      detalle = "no se pudo leer el archivo descargado"
+      return
+    end
     local contenido = f:read("*a")
     f:close()
-    if not contenido:find("LS_RAFAGA_PLUGIN", 1, true) then return end
+    if not contenido:find("LS_RAFAGA_PLUGIN", 1, true) then
+      detalle = "el archivo descargado no es este plugin"
+      return
+    end
     local versionArchivo = tonumber(contenido:match("local VERSION_LOCAL = (%d+)"))
-    if not versionArchivo or versionArchivo < versionRemota then return end
+    if not versionArchivo or versionArchivo < versionRemota then
+      detalle = "el numero de version del plugin no coincide con version.txt"
+      return
+    end
 
     local ClaseArchivo = luajava.bindClass("java.io.File")
     local destino = ClaseArchivo(rutaActualizacion)
@@ -152,15 +206,20 @@ local function instalarActualizacion(versionRemota)
     if ClaseArchivo(rutaTemp).renameTo(destino) then
       prefsAutoClicker.edit().putInt("versionActualizacion", versionArchivo).apply()
       instalada = true
+    else
+      detalle = "no se pudo guardar la actualizacion"
     end
   end)
-  return instalada
+  if not ok then detalle = tostring(errPcall) end
+  return instalada, detalle
 end
 
--- Busca actualizaciones y renueva la licencia. Devuelve: "instalada", "actual", "sinconexion" o "error"
+-- Busca actualizaciones y renueva la licencia.
+-- Devuelve: "instalada", "actual", "sinconexion" o "error" (y un detalle)
 local function revisarActualizaciones()
-  local vRemota, vence = leerVersionRemota()
-  if not vRemota then return "sinconexion" end
+  local vRemota, extra = leerVersionRemota()
+  if not vRemota then return "sinconexion", extra end
+  local vence = extra
 
   if vence and fechaATiempo(vence) then
     prefsAutoClicker.edit().putString("licenciaVence", vence).apply()
@@ -169,8 +228,9 @@ local function revisarActualizaciones()
 
   local vActual = math.max(VERSION_LOCAL, prefsAutoClicker.getInt("versionActualizacion", 0))
   if vRemota > vActual then
-    if instalarActualizacion(vRemota) then return "instalada", vRemota end
-    return "error"
+    local okInstalar, detalle = instalarActualizacion(vRemota)
+    if okInstalar then return "instalada", vRemota end
+    return "error", detalle
   end
   return "actual"
 end
@@ -181,7 +241,10 @@ local function ejecutarRevision(sincrono, alTerminar)
   local hilo = Thread(Runnable({
     run = function()
       local ok, r, v = pcall(revisarActualizaciones)
-      if not ok then r = "error" end
+      if not ok then
+        v = r
+        r = "error"
+      end
       resultado = r
       if alTerminar then pcall(alTerminar, r, v) end
     end
@@ -620,9 +683,9 @@ local function mostrarMenuOIniciar()
           local enUso = math.max(VERSION_LOCAL, prefsAutoClicker.getInt("versionActualizacion", 0))
           service.speak("Ya tienes la ultima version, la " .. textoVersion(enUso) .. ".")
         elseif res == "sinconexion" then
-          service.speak("No se pudo conectar. Revisa tu internet.")
+          service.speak("No se pudo conectar. Detalle: " .. resumirError(nuevaVersion))
         else
-          service.speak("No se pudo instalar la actualizacion.")
+          service.speak("No se pudo instalar la actualizacion. Detalle: " .. resumirError(nuevaVersion))
         end
       end)
     end
